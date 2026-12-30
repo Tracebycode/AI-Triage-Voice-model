@@ -1,0 +1,12 @@
+.env
+__pycache__/
+*.pyc
+*.onnx
+*.bin
+*.gguf
+*.pt
+*.wav
+*.pcm
+models/
+recordings/
+.vscode/

@@ -1,0 +1,5 @@
+numpy
+scipy
+faster-whisper
+requests
+python-dotenv
