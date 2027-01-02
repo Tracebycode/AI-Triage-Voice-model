@@ -3,13 +3,22 @@ import json
 import socket
 import struct
 import threading
+import time
 import requests
 import numpy as np
 from scipy.signal import resample_poly
 from faster_whisper import WhisperModel
 from dotenv import load_dotenv
+from piper.voice import PiperVoice
 
 load_dotenv()
+
+PIPER_MODEL_PATH = os.getenv("PIPER_MODEL_PATH", "/app/models/en_US-lessac-medium.onnx")
+PIPER_CONFIG_PATH = os.getenv("PIPER_CONFIG_PATH", "/app/models/en_US-lessac-medium.onnx.json")
+
+print("Loading Piper TTS voice model...")
+piper_voice = PiperVoice.load(PIPER_MODEL_PATH, config_path=PIPER_CONFIG_PATH)
+print(f"Piper TTS ready (native sample rate: {piper_voice.config.sample_rate} Hz).")
 
 HOST = os.getenv("AUDIOSOCKET_HOST", "0.0.0.0")
 PORT = int(os.getenv("AUDIOSOCKET_PORT", "9099"))
@@ -41,6 +50,38 @@ def pcm_8k_to_16k_float32(raw_pcm: bytes) -> np.ndarray:
     audio_i16 = np.frombuffer(raw_pcm, dtype=np.int16)
     audio_f32 = audio_i16.astype(np.float32) / 32768.0
     return resample_poly(audio_f32, up=2, down=1).astype(np.float32)
+
+
+def pcm_to_8k_int16(raw_pcm: bytes, src_rate: int) -> bytes:
+    """Resample Piper output (e.g. 22050 Hz) down to 8 kHz 16-bit mono PCM for Asterisk."""
+    if src_rate == 8000:
+        return raw_pcm
+    audio_i16 = np.frombuffer(raw_pcm, dtype=np.int16)
+    audio_f32 = audio_i16.astype(np.float32) / 32768.0
+    gcd = int(np.gcd(src_rate, 8000))
+    resampled = resample_poly(audio_f32, up=8000 // gcd, down=src_rate // gcd)
+    return np.clip(resampled * 32767.0, -32768, 32767).astype(np.int16).tobytes()
+
+
+def speak_via_audiosocket(conn: socket.socket, text: str):
+    """Synthesize text with Piper TTS and stream 320-byte (20 ms) 0x10 frames back to Asterisk."""
+    if not text:
+        return
+    try:
+        raw_pcm = b"".join(piper_voice.synthesize_stream_raw(text))
+        pcm_8k = pcm_to_8k_int16(raw_pcm, piper_voice.config.sample_rate)
+
+        chunk_size = 320  # 20 ms of 8 kHz 16-bit mono PCM
+        for i in range(0, len(pcm_8k), chunk_size):
+            chunk = pcm_8k[i : i + chunk_size]
+            if len(chunk) < chunk_size:
+                chunk += b"\x00" * (chunk_size - len(chunk))
+            header = struct.pack("!BH", 0x10, len(chunk))
+            conn.sendall(header + chunk)
+            time.sleep(0.018)  # Pace near real-time 20 ms frames
+        print(f"[TTS] Sent {len(pcm_8k)} bytes (8 kHz PCM) back to Asterisk.")
+    except Exception as exc:
+        print(f"[TTS Error] {exc}")
 
 
 def call_llm(transcript: str) -> dict:
@@ -134,6 +175,13 @@ def handle_call(conn: socket.socket, addr):
                     if text:
                         print(f"[STT] {text}")
                         full_transcript.append(text)
+                        turn_result = call_llm(text)
+                        spoken = turn_result.get("spoken_response", "")
+                        if spoken:
+                            speak_via_audiosocket(conn, spoken)
+                        if turn_result.get("is_emergency"):
+                            turn_result["transcript"] = " ".join(full_transcript)
+                            post_summary_async(turn_result)
             elif msg_type == 0x00:
                 break
 
